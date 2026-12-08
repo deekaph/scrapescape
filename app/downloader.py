@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import logging
 import urllib.request
 from datetime import datetime, timezone
@@ -590,14 +591,32 @@ def _fallback_scrape(url: str, output_dir: str, cookies_file: str | None = None,
     }
 
 
-def _download_m3u8_via_ytdlp(m3u8_url: str, page_url: str, title: str, output_dir: str, cookies_file: str | None, progress_callback=None) -> dict:
-    """Use yt-dlp to download an HLS stream from a direct m3u8 URL."""
+def _download_m3u8_via_ytdlp(m3u8_url: str, page_url: str, title: str, output_dir: str,
+                             cookies_file: str | None, progress_callback=None,
+                             allow_browser_fallback: bool = True) -> dict:
+    """Download an HLS/DASH manifest (or direct media URL) via yt-dlp.
+
+    yt-dlp — not our own loop — parses master/media playlists, resolves relative
+    segment URLs, fetches every fragment, finalises atomically and continues a
+    `.part` on a re-run (continuedl). `allow_browser_fallback=False` when the caller
+    IS the browser path, so a redirect loop can't bounce back into it forever."""
     site = urlparse(page_url).hostname or "unknown"
     site = site.replace("www.", "").split(".")[0]
     url_hash = hashlib.md5(page_url.encode()).hexdigest()[:8]
 
     parsed = urlparse(page_url)
     origin = f"{parsed.scheme}://{parsed.hostname}"
+
+    def _hook(d):
+        if _cancel_flag.get(page_url):
+            raise Exception("Download cancelled")
+        if d.get("status") == "downloading" and progress_callback:
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes", 0)
+            pct = (downloaded / total) * 100 if total else 0
+            speed = _strip_ansi((d.get("_speed_str") or "").strip())
+            size = _strip_ansi((d.get("_total_bytes_str") or d.get("_total_bytes_estimate_str") or "").strip())
+            progress_callback(pct, speed, size)
 
     outtmpl = os.path.join(output_dir, f"[{site}] {title} [{url_hash}].%(ext)s")
     # Inherit impersonation / socket_timeout from the base opts — this HLS path
@@ -613,6 +632,7 @@ def _download_m3u8_via_ytdlp(m3u8_url: str, page_url: str, title: str, output_di
         },
         "referer": page_url,
         "concurrent_fragment_downloads": _FRAGMENT_CONCURRENCY,
+        "progress_hooks": [_hook],
     }
     if valid_cookies_file(cookies_file):
         opts["cookiefile"] = cookies_file
@@ -620,212 +640,234 @@ def _download_m3u8_via_ytdlp(m3u8_url: str, page_url: str, title: str, output_di
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(m3u8_url, download=True)
-            if info:
-                filename = ydl.prepare_filename(info)
-                base, _ = os.path.splitext(filename)
-                for ext in (".mp4", ".mkv", ".webm", ".ts"):
-                    if os.path.exists(base + ext):
-                        filename = base + ext
-                        break
-                return {
-                    "success": True,
-                    "title": title,
-                    "filename": os.path.basename(filename),
-                    "filepath": filename,
-                    "filesize": "",
-                }
+            if not info:
+                return {"success": False, "reason": "no_media",
+                        "error": "Stream manifest produced no downloadable media"}
+            filename = ydl.prepare_filename(info)
+        base, _ = os.path.splitext(filename)
+        for ext in (".mp4", ".mkv", ".webm", ".ts"):
+            if os.path.exists(base + ext):
+                filename = base + ext
+                break
+        return {
+            "success": True,
+            "title": title,
+            "filename": os.path.basename(filename),
+            "filepath": filename,
+            "filesize": "",
+        }
     except Exception as e:
         err = _strip_ansi(str(e))
-        if "redirect" in err.lower() or "302" in err:
+        low = err.lower()
+        if "cancel" in low:
+            _cancel_flag.pop(page_url, None)
+            return {"success": False, "reason": "cancelled", "error": "Download cancelled"}
+        if allow_browser_fallback and ("redirect" in low or "302" in err):
             logger.info("HLS redirect loop — trying headless browser fallback")
             return _download_via_browser(m3u8_url, page_url, title, output_dir, progress_callback=progress_callback)
-        return {"success": False, "error": f"Fallback HLS download failed — {err}"}
+        reason = "integrity_error"
+        if "403" in err or "forbidden" in low:
+            reason = "access_denied"
+        elif "410" in err or "expired" in low or "token" in low:
+            reason = "expired_media"
+        elif _is_transient(err):
+            reason = "download_interrupted"
+        return {"success": False, "reason": reason, "error": f"Fallback HLS download failed — {err}"}
+
+
+def _classify_media_url(url: str) -> str | None:
+    """Classify an intercepted response URL as a manifest, a progressive media file,
+    or None — matching on the path extension (query ignored), not a bare substring, so
+    '.../master.m3u8?token=' is a manifest but '/sprites.png' or '/analytics' is not."""
+    low = url.lower()
+    path = urlparse(url).path.lower()
+    if path.endswith((".m3u8", ".mpd")) or ".m3u8" in low or ".mpd" in low:
+        return "manifest"
+    if path.endswith((".mp4", ".webm", ".mkv", ".m4v")):
+        return "progressive"
+    return None
+
+
+def _write_netscape_cookies(cookies: list, tag: str) -> str:
+    """Write Playwright context cookies to a temp Netscape cookies.txt for yt-dlp.
+
+    Letting the browser clear Cloudflare and then handing yt-dlp those cookies is the
+    whole point — fetching segments with a cookieless urllib (the old code) 403s on
+    exactly the sites the browser was launched for. Returns the path; the caller MUST
+    delete it, it holds cf_clearance / session secrets."""
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in cookies:
+        domain = c.get("domain", "")
+        if not domain or not c.get("name"):
+            continue
+        subdomain_flag = "TRUE" if domain.startswith(".") else "FALSE"
+        if c.get("httpOnly"):
+            domain = "#HttpOnly_" + domain
+        expires = int(c.get("expires", 0) or 0)
+        if expires < 0:  # Playwright uses -1 for session cookies
+            expires = 0
+        lines.append("\t".join([
+            domain, subdomain_flag, c.get("path", "/") or "/",
+            "TRUE" if c.get("secure") else "FALSE", str(expires),
+            c.get("name", ""), c.get("value", ""),
+        ]))
+    # mkstemp: unpredictable name + 0600, so a planted symlink can't redirect the
+    # write of these secrets (vs a predictable /tmp/<hash> path).
+    fd, path = tempfile.mkstemp(prefix=f"scrapescape_cookies_{tag}_", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
+def _launch_chromium(p):
+    """Launch headless Chromium. --disable-dev-shm-usage is the real container fix
+    (LXC/Docker give /dev/shm ~64 MB, which a Cloudflare page overruns → crash). We
+    keep the sandbox ON — the service runs as an unprivileged user, so --no-sandbox
+    only weakens isolation. ponytail: fall back to --no-sandbox only if the sandbox
+    genuinely can't start (some minimal containers lack the kernel features)."""
+    base = ["--disable-dev-shm-usage", "--disable-gpu"]
+    try:
+        return p.chromium.launch(headless=True, args=base)
+    except Exception as e:
+        logger.warning("Chromium sandboxed launch failed (%s) — retrying with --no-sandbox "
+                       "(reduced isolation)", _strip_ansi(str(e)))
+        return p.chromium.launch(headless=True, args=base + ["--no-sandbox"])
+
+
+def _diagnose_no_media(page, url_hash: str) -> tuple[str, str]:
+    """Record WHY nothing was intercepted, while the page is still open, as an
+    actionable (reason, hint). Screenshot kept for manual inspection. We never log the
+    captured media URL (it may be signed) — only the page title/URL the user gave us."""
+    try:
+        ftitle, furl = page.title(), page.url
+        shot = os.path.join(tempfile.gettempdir(), f"scrapescape_headless_{url_hash}.png")
+        page.screenshot(path=shot)
+        cf = any(k in (ftitle or "").lower() for k in (
+            "just a moment", "attention required", "cloudflare", "checking your browser"))
+        logger.warning("Browser: no media — title=%r url=%s cloudflare_wall=%s (screenshot: %s)",
+                       ftitle, furl, cf, shot)
+        if cf:
+            return "cloudflare_challenge", ("Cloudflare challenge was not passed — headless Chromium "
+                                            "is being detected and blocked")
+        return "no_media", ("page loaded but no HLS/DASH/progressive stream was requested — the player "
+                            f"likely needs a login or a manual play interaction (screenshot: {shot})")
+    except Exception as e:
+        return "no_media", f"page state could not be read ({_strip_ansi(str(e))})"
 
 
 def _download_via_browser(m3u8_url: str, page_url: str, title: str, output_dir: str, progress_callback=None) -> dict:
-    """Last resort: use a headless browser to visit the page, intercept the HLS stream,
-    and download using the browser's authenticated session."""
+    """Last resort: drive a headless browser to the page so it clears Cloudflare and
+    the player reveals its stream, then hand the captured manifest + the browser's
+    cookies to yt-dlp (which does playlist parsing, URL resolution, completeness,
+    atomic finalise and `.part` resume properly). m3u8_url, when supplied by the HLS
+    redirect path, is the seed URL to retry with the freshly-cleared session."""
     try:
         from playwright.sync_api import sync_playwright
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
     except ImportError:
-        return {"success": False, "error": "Cloudflare-protected stream — install playwright: pip install playwright && playwright install chromium"}
+        return {"success": False, "reason": "browser_unavailable",
+                "error": "Headless browser fallback needs playwright — "
+                         "install it: pip install playwright && playwright install chromium"}
 
-    site = urlparse(page_url).hostname or "unknown"
-    site = site.replace("www.", "").split(".")[0]
     url_hash = hashlib.md5(page_url.encode()).hexdigest()[:8]
-
     logger.info("Browser fallback: launching headless Chromium for %s", page_url)
 
-    captured_m3u8 = {"url": None, "segments": []}
+    # First-seen, de-duplicated media URLs (no per-segment capture — yt-dlp fetches
+    # segments itself from the manifest, so capturing .ts here only caused double-writes).
+    media = {"manifests": [], "progressive": [], "seen": set()}
 
     def handle_response(response):
-        url = response.url
-        if ".m3u8" in url:
-            logger.info("Browser: intercepted m3u8 at %s", url[:120])
-            captured_m3u8["url"] = url
-            try:
-                body = response.text()
-                # Extract .ts segment URLs from the m3u8
-                for line in body.splitlines():
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        if line.startswith("http"):
-                            captured_m3u8["segments"].append(line)
-                        else:
-                            # Relative URL
-                            base = url.rsplit("/", 1)[0]
-                            captured_m3u8["segments"].append(f"{base}/{line}")
-            except Exception:
-                pass
-        elif ".ts" in url and url.startswith("http"):
-            captured_m3u8["segments"].append(url)
+        u = response.url
+        if u in media["seen"]:
+            return
+        kind = _classify_media_url(u)
+        if not kind:
+            return
+        media["seen"].add(u)
+        if kind == "manifest":
+            media["manifests"].append(u)
+            logger.info("Browser: intercepted manifest (.%s)", urlparse(u).path.rsplit(".", 1)[-1][:5])
+        else:
+            media["progressive"].append(u)
+            logger.info("Browser: intercepted progressive media")
 
-    no_stream_error = None
+    captured = None
+    browser_cookies = None
+    fail = None  # (reason, error) when nothing usable was captured
+
     try:
         with sync_playwright() as p:
-            logger.info("Browser: launching Chromium...")
-            # Container-safe flags: LXC/Docker give /dev/shm only ~64 MB, which a
-            # heavy Cloudflare challenge page overruns → Chromium crashes and the
-            # wait loop blows straight through. --disable-dev-shm-usage puts shared
-            # memory on disk; --no-sandbox is required when running as root.
-            browser = p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-            )
-            context = browser.new_context(user_agent=_USER_AGENT)
-            page = context.new_page()
-            page.on("response", handle_response)
+            try:
+                browser = _launch_chromium(p)
+            except Exception as e:
+                return {"success": False, "reason": "browser_launch_failed",
+                        "error": f"Headless browser failed to launch — {_strip_ansi(str(e))}"}
+            try:
+                context = browser.new_context(user_agent=_USER_AGENT)
+                page = context.new_page()
+                page.on("response", handle_response)
 
-            logger.info("Browser: navigating to %s", page_url)
-            page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
-            logger.info("Browser: page loaded, waiting for Cloudflare...")
-            page.wait_for_timeout(5000)
-
-            # Click play/age-gate buttons
-            for selector in ["button.cf_18y", ".playaction", ".vjs-big-play-button", "[onclick*='cf18y']"]:
+                logger.info("Browser: navigating to %s", page_url)
                 try:
-                    el = page.query_selector(selector)
-                    if el:
-                        logger.info("Browser: clicking %s", selector)
-                        el.click()
-                        page.wait_for_timeout(2000)
-                except Exception:
-                    pass
-
-            # Wait for video stream to be intercepted
-            logger.info("Browser: waiting for video stream to load...")
-            for i in range(12):  # up to 60 seconds
-                page.wait_for_timeout(5000)
-                if captured_m3u8["url"] or len(captured_m3u8["segments"]) > 0:
-                    logger.info("Browser: stream captured after %ds", (i + 1) * 5)
-                    break
-                logger.info("Browser: still waiting... (%ds)", (i + 1) * 5)
-
-            # Give it a moment to capture more segments
-            if captured_m3u8["segments"]:
-                page.wait_for_timeout(3000)
-
-            # Nothing intercepted — record WHY (Cloudflare wall vs no play started)
-            # while the page is still open, so the failure is actionable.
-            if not captured_m3u8["url"] and not captured_m3u8["segments"]:
-                try:
-                    ftitle, furl = page.title(), page.url
-                    shot = os.path.join("/tmp", f"scrapescape_headless_{url_hash}.png")
-                    page.screenshot(path=shot)
-                    cf = any(k in (ftitle or "").lower() for k in (
-                        "just a moment", "attention required", "cloudflare", "checking your browser"))
-                    logger.warning("Browser: no stream — title=%r url=%s cloudflare_wall=%s (screenshot: %s)",
-                                   ftitle, furl, cf, shot)
-                    hint = ("Cloudflare challenge not passed (headless is detected)" if cf
-                            else "page loaded but the player never started the stream (needs a play click or login)")
+                    page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+                except PlaywrightTimeout:
+                    fail = ("navigation_timeout", "Browser fallback: page did not load within 30s")
                 except Exception as e:
-                    hint = f"and couldn't read the final page ({e})"
-                no_stream_error = f"Browser fallback: no video stream intercepted — {hint}"
+                    fail = ("navigation_failed", f"Browser fallback: navigation failed — {_strip_ansi(str(e))}")
 
-            browser.close()
-
-        if no_stream_error:
-            return {"success": False, "error": no_stream_error}
-
-        # If we captured an m3u8 URL that works from the browser context,
-        # save the segments list and download them
-        if captured_m3u8["segments"]:
-            total_segs = len(captured_m3u8["segments"])
-            logger.info("Browser: captured %d segments, downloading...", total_segs)
-            filepath = os.path.join(output_dir, f"[{site}] {title} [{url_hash}].ts")
-            total_bytes = 0
-            consecutive_fails = 0
-            max_consecutive_fails = 10
-
-            with open(filepath, "wb") as f:
-                for i, seg_url in enumerate(captured_m3u8["segments"]):
-                    # Check for cancellation
-                    if _cancel_flag.get(page_url):
-                        logger.info("Browser: download cancelled by user at segment %d/%d", i, total_segs)
-                        _cancel_flag.pop(page_url, None)
-                        return {"success": False, "error": "Download cancelled"}
-
-                    # Retry with backoff
-                    data = None
-                    for attempt in range(4):
+                if fail is None:
+                    page.wait_for_timeout(5000)  # let Cloudflare settle
+                    for selector in ["button.cf_18y", ".playaction", ".vjs-big-play-button", "[onclick*='cf18y']"]:
                         try:
-                            req = urllib.request.Request(seg_url, headers={"User-Agent": _USER_AGENT, "Referer": page_url})
-                            data = urllib.request.urlopen(req, timeout=30).read()
-                            consecutive_fails = 0
-                            break
-                        except urllib.request.HTTPError as e:
-                            if e.code == 429:
-                                wait = (attempt + 1) * 5
-                                if attempt == 0:
-                                    logger.warning("Browser: rate limited at segment %d, waiting %ds...", i, wait)
-                                _time.sleep(wait)
-                            else:
-                                logger.warning("Browser: segment %d HTTP %d on attempt %d", i, e.code, attempt + 1)
-                                break
+                            el = page.query_selector(selector)
+                            if el:
+                                logger.info("Browser: clicking %s", selector)
+                                el.click()
+                                page.wait_for_timeout(2000)
                         except Exception as e:
-                            logger.warning("Browser: segment %d error: %s", i, str(e))
+                            logger.debug("Browser: click %s failed: %s", selector, _strip_ansi(str(e)))
+
+                    logger.info("Browser: waiting for a media request...")
+                    for i in range(12):  # up to 60s
+                        page.wait_for_timeout(5000)
+                        if media["manifests"] or media["progressive"]:
+                            logger.info("Browser: media captured after %ds", (i + 1) * 5)
                             break
 
-                    if data:
-                        f.write(data)
-                        f.flush()
-                        total_bytes += len(data)
+                    captured = (media["manifests"][0] if media["manifests"]
+                                else m3u8_url if m3u8_url
+                                else media["progressive"][0] if media["progressive"] else None)
+                    if captured:
+                        browser_cookies = context.cookies()
                     else:
-                        consecutive_fails += 1
-                        if consecutive_fails >= max_consecutive_fails:
-                            logger.error("Browser: %d consecutive segment failures, aborting", max_consecutive_fails)
-                            break
-
-                    pct = ((i + 1) / total_segs) * 100
-                    size_str = f"{total_bytes // (1024*1024)}MB ({i+1}/{total_segs} segments)"
-                    if progress_callback:
-                        progress_callback(pct, "", size_str)
-                    if (i + 1) % 50 == 0:
-                        logger.info("Browser: %d/%d segments (%.1f%%, %dMB)", i + 1, total_segs, pct, total_bytes // (1024*1024))
-
-                    # Small delay to avoid rate limiting
-                    _time.sleep(0.1)
-
-            filesize = os.path.getsize(filepath)
-            if filesize < 10000:
-                os.remove(filepath)
-                return {"success": False, "error": "Browser fallback: downloaded file too small"}
-
-            if consecutive_fails >= max_consecutive_fails:
-                return {"success": False, "error": f"Browser fallback: too many segment failures — got {total_bytes // (1024*1024)}MB before aborting"}
-
-            return {
-                "success": True,
-                "title": title,
-                "filename": os.path.basename(filepath),
-                "filepath": filepath,
-                "filesize": f"{filesize // (1024*1024)}MB",
-            }
-
-        return {"success": False, "error": "Browser fallback: captured m3u8 but no segments found"}
-
+                        fail = _diagnose_no_media(page, url_hash)
+            finally:
+                browser.close()
     except Exception as e:
-        return {"success": False, "error": f"Browser fallback failed — {_strip_ansi(str(e))}"}
+        return {"success": False, "reason": "browser_error",
+                "error": f"Headless browser fallback crashed — {_strip_ansi(str(e))}"}
+
+    if not captured:
+        reason, err = fail or ("no_media", "Browser fallback: no media stream detected")
+        return {"success": False, "reason": reason, "error": err}
+
+    # Hand off to yt-dlp with the browser's Cloudflare-cleared cookies. The temp cookie
+    # file holds secrets — delete it no matter how the download ends.
+    tmp_cookie = None
+    try:
+        if browser_cookies:
+            tmp_cookie = _write_netscape_cookies(browser_cookies, url_hash)
+        logger.info("Browser: handing captured stream to yt-dlp (%d cookies)",
+                    len(browser_cookies or []))
+        return _download_m3u8_via_ytdlp(captured, page_url, title, output_dir, tmp_cookie,
+                                        progress_callback=progress_callback,
+                                        allow_browser_fallback=False)
+    finally:
+        if tmp_cookie:
+            try:
+                os.remove(tmp_cookie)
+            except OSError:
+                pass
 
 
 def _get_domain(url: str) -> str:

@@ -1,0 +1,149 @@
+# CLAUDE.md — ScrapeScape
+
+Single-user, local-only video/music downloader. FastAPI + WebSocket backend, a
+hand-written vanilla-JS frontend (no build step, no `package.json`). Paste a URL,
+it finds the media, downloads it, and dedups against a SQLite history.
+
+## Architecture
+
+- `app/main.py` — FastAPI app, REST + WebSocket, serves `app/static/`.
+- `app/downloader.py` — video engine + `DownloadManager` (queue/workers).
+- `app/music.py` — music tab (separate queue/manager).
+- `app/database.py` — SQLite (`scrapescape.db`), source of truth for dedup/history.
+- `app/bookmarks.py` — Chrome bookmark import.
+- `app/static/` — `app.js`, `index.html`, `style.css`. Edit directly.
+- `browser-extension/` — MV3 companion; POSTs to `/api/queue` with an
+  `X-Scrapescape-Extension` header guard.
+
+Run: `python run.py` (or `scrapescape.py`) → Uvicorn on `:8888`.
+
+### Video download flow (`_do_download`)
+
+1. **yt-dlp primary** — handles thousands of sites. `outtmpl =
+   [%(extractor)s] %(title).100s [%(id)s].%(ext)s`. Chrome impersonation via
+   curl_cffi (needs the backend installed or it 403s Cloudflare sites).
+2. **`Unsupported URL` / `No video formats`** → `_fallback_scrape`: fetch page,
+   regex for `.m3u8`/`.mp4`, score, download. Direct m3u8 → `_download_m3u8_via_ytdlp`.
+3. **`403`/Cloudflare** (or fallback page-fetch fails, or scrape grabs a <1 MB
+   decoy) → `_download_via_browser`: headless Chromium.
+4. **magnet:/.torrent** → aria2c (`_download_torrent`). Reports success only on
+   aria2 exit 0.
+
+### Headless browser fallback (`_download_via_browser`) — how it works now
+
+The browser exists for one reason: **clear Cloudflare / let a JS player reveal its
+stream**, on *this* machine so `cf_clearance` is bound to the server's own IP.
+
+1. Launch Chromium (`_launch_chromium`): sandbox **on**, `--disable-dev-shm-usage`
+   (the real container fix); falls back to `--no-sandbox` only if the sandbox
+   can't start.
+2. Navigate, let Cloudflare settle, click known play/age-gate selectors.
+3. Intercept responses and classify media URLs (`_classify_media_url`): HLS/DASH
+   **manifest** (`.m3u8`/`.mpd`) preferred, else progressive (`.mp4`/…).
+4. Export the browser's cookies (`_write_netscape_cookies`) and hand the manifest
+   URL **to yt-dlp** (`_download_m3u8_via_ytdlp`, `allow_browser_fallback=False`).
+   yt-dlp does playlist parsing, relative-URL resolution, fragment completeness,
+   atomic finalise and `.part` continuation — we do **not** hand-roll segments.
+5. No media captured → `_diagnose_no_media` saves a screenshot to the temp dir and
+   returns a specific reason (see below).
+
+Failure results carry a `reason` code for logs/tests: `browser_unavailable`,
+`browser_launch_failed`, `navigation_timeout`, `navigation_failed`,
+`cloudflare_challenge`, `no_media`, `access_denied`, `expired_media`,
+`download_interrupted`, `integrity_error`, `cancelled`, `browser_error`.
+
+### Queue / resume
+
+`DownloadManager._process_loop` pulls `queued` items, honours
+`max_concurrent`/`max_per_site`, retries transient network errors with backoff
+(`_fail_or_retry`). **Resume is a re-run, not a byte-resume**: `resume_all`/
+`resume_one` just flip `paused → queued`; the worker re-runs `_do_download` from
+the original page URL. True byte-level continuation only happens inside yt-dlp
+(`continuedl`, `.part`). There is no separate "resume discovery" path — a fresh
+download and a resumed one are identical.
+
+## Deployment (production: host `mfvs`, Proxmox VM on Sirius)
+
+- App dir `/srv/scrapescape`, venv `/srv/scrapescape/venv`, media on `/mnt/heat`
+  (VirtioFS). Service `scrapescape.service`, user/group `deekaph`, Uvicorn `:8888`.
+- Playwright Chromium must be installed **in the venv**:
+  `/srv/scrapescape/venv/bin/playwright install chromium` (plus OS deps). This
+  was the original "no Chromium executable" failure.
+- SQLite lives on a slow mount — `database.py` uses WAL + `timeout=30` +
+  `synchronous=NORMAL`. Keep concurrency modest.
+
+### Deploy a change
+
+```bash
+# on mfvs, as deekaph
+cd /srv/scrapescape && git fetch && git checkout <branch> && git pull
+/srv/scrapescape/venv/bin/pip install -r requirements.txt   # if deps changed
+sudo systemctl restart scrapescape
+journalctl -u scrapescape -f
+```
+
+### Rollback
+
+```bash
+cd /srv/scrapescape && git checkout main && git pull
+sudo systemctl restart scrapescape
+```
+
+Partial downloads (`*.part`) are preserved across restarts; yt-dlp continues them.
+
+## Debugging the browser fallback
+
+- Watch logs: `journalctl -u scrapescape --since "1 hour ago" --no-pager`.
+- "no media" failures drop a screenshot at `${TMPDIR:-/tmp}/scrapescape_headless_<hash>.png`
+  — open it to see Cloudflare wall vs. a play button vs. a login.
+- The error message now states the cause (Cloudflare challenge, needs login/play,
+  nav timeout, etc.). You should not need to read source to know why it failed.
+- Secrets: never logged. We log a cookie **count**, never cookie values; never the
+  (possibly signed) captured media URL — only its extension.
+
+## Confirmed findings (2026-12, `fix/browser-fallback-reliability`)
+
+Diagnosed by reading the code; the specific failing production site could **not**
+be reproduced from the dev box (no prod access, no journal, dev DB empty).
+
+- The old browser fallback fetched HLS segments with a **cookieless urllib** —
+  throwing away the Cloudflare cookies the browser just earned, so segments 403'd
+  on exactly the sites the browser was launched for. **This is the most likely
+  cause of the reported "no video stream" on resume.** Fixed by handing the
+  manifest + browser cookies to yt-dlp.
+- Other real defects fixed: `.m3u8`/`.ts` substring matching (now path-extension
+  classification), master-vs-media playlist confusion and string-concat relative
+  URLs (now yt-dlp's job), **duplicate segments** (captured from the playlist body
+  *and* each `.ts` response), `wb` truncation of partials, silently-skipped
+  segments, 10 KB "success" threshold, unused `m3u8_url` arg (now the seed URL for
+  the redirect path), `--no-sandbox` under an unprivileged user, swallowed
+  exceptions, `browser.close()` not in a `finally`.
+
+## Outstanding / site-specific limitations
+
+- If a site binds its stream to more than cookies (per-request signed headers, or
+  a manifest URL only valid from the page's JS context), yt-dlp may still 403 even
+  with the browser cookies. That is a genuine site limitation, now reported as
+  `access_denied` / `expired_media` rather than a generic failure.
+- Play/age-gate clicking uses a fixed selector list; a site with a different play
+  control won't auto-start. Add its selector in `_download_via_browser`.
+- DASH (`.mpd`) is detected and passed to yt-dlp but hasn't been verified against a
+  live DASH site.
+- Cancellation of an in-flight yt-dlp download is cooperative (checked in the
+  progress hook via `_cancel_flag`), not a hard kill — same as the primary path.
+
+## Tests
+
+No pytest in the venv. Offline self-checks, run directly:
+
+```bash
+.venv/bin/python -m app.downloader            # in-module _demo* checks
+.venv/bin/python tests/test_browser_fallback.py
+```
+
+## Conventions
+
+- `cookies.txt` / `bookmarks.txt` are secrets: git-ignored, never logged. Tests use
+  `$SCRAPESCAPE_COOKIES_FILE`, never a file in the repo.
+- Remote: `github.com/deekaph/scrapescape`. Work on feature branches; PRs are small
+  and issue-scoped.
