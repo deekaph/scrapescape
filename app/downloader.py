@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import logging
 import urllib.request
 from datetime import datetime, timezone
@@ -72,6 +73,11 @@ def _cookies_opt():
 
 # Cancellation flags for long-running downloads (keyed by URL)
 _cancel_flag: dict[str, bool] = {}
+
+# Only one headless/headful browser session at a time: the shared persistent Chromium
+# profile can't be opened twice (Chromium locks the user-data-dir). The browser path is
+# the slow last resort anyway. ponytail: add a profile pool if it ever needs concurrency.
+_browser_lock = threading.Lock()
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -719,19 +725,52 @@ def _write_netscape_cookies(cookies: list, tag: str) -> str:
     return path
 
 
+def _chromium_profile_dir() -> str:
+    """Persistent Chromium profile. Once Cloudflare clears (a human/Turnstile pass),
+    cf_clearance lives here so later downloads skip the challenge. Override with
+    SCRAPESCAPE_CHROMIUM_PROFILE."""
+    return os.environ.get("SCRAPESCAPE_CHROMIUM_PROFILE") or os.path.join(
+        os.path.expanduser("~"), ".cache", "scrapescape", "chromium")
+
+
 def _launch_chromium(p):
-    """Launch headless Chromium. --disable-dev-shm-usage is the real container fix
-    (LXC/Docker give /dev/shm ~64 MB, which a Cloudflare page overruns → crash). We
-    keep the sandbox ON — the service runs as an unprivileged user, so --no-sandbox
-    only weakens isolation. ponytail: fall back to --no-sandbox only if the sandbox
-    genuinely can't start (some minimal containers lack the kernel features)."""
+    """Launch a persistent Chromium context.
+
+    Headful when a display is present (DISPLAY set — e.g. the service started under
+    `xvfb-run`): real Chrome passes Cloudflare's "verify you are human" Turnstile that
+    headless trips. No display → headless (still works for non-Cloudflare sites).
+    --disable-dev-shm-usage is the container fix (/dev/shm ~64 MB overruns → crash).
+    Sandbox stays ON (unprivileged service); drop to --no-sandbox only if it can't
+    start. Persistent profile keeps the earned clearance across runs."""
+    headful = bool(os.environ.get("DISPLAY"))
+    profile = _chromium_profile_dir()
+    os.makedirs(profile, exist_ok=True)
     base = ["--disable-dev-shm-usage", "--disable-gpu"]
+    logger.info("Browser: launching %s Chromium", "headful (Xvfb)" if headful else "headless")
     try:
-        return p.chromium.launch(headless=True, args=base)
+        return p.chromium.launch_persistent_context(
+            profile, headless=not headful, user_agent=_USER_AGENT, args=base)
     except Exception as e:
         logger.warning("Chromium sandboxed launch failed (%s) — retrying with --no-sandbox "
                        "(reduced isolation)", _strip_ansi(str(e)))
-        return p.chromium.launch(headless=True, args=base + ["--no-sandbox"])
+        return p.chromium.launch_persistent_context(
+            profile, headless=not headful, user_agent=_USER_AGENT, args=base + ["--no-sandbox"])
+
+
+def _click_cloudflare_turnstile(page) -> None:
+    """Best-effort click of Cloudflare's interactive "verify you are human" Turnstile
+    checkbox. It lives in a cross-origin iframe, so query_selector can't reach it —
+    use frame_locator. Headful Chrome usually makes Turnstile invisible (no click
+    needed); this only helps when it still demands the checkbox. Never raises."""
+    try:
+        frame = page.frame_locator(
+            "iframe[src*='challenges.cloudflare.com'], iframe[title*='Cloudflare'], "
+            "iframe[title*='human']")
+        frame.locator("input[type=checkbox], label").first.click(timeout=4000)
+        logger.info("Browser: clicked Cloudflare Turnstile checkbox")
+        page.wait_for_timeout(4000)
+    except Exception as e:
+        logger.debug("Browser: no Turnstile checkbox to click (%s)", _strip_ansi(str(e)))
 
 
 def _diagnose_no_media(page, url_hash: str) -> tuple[str, str]:
@@ -795,15 +834,17 @@ def _download_via_browser(m3u8_url: str, page_url: str, title: str, output_dir: 
     browser_cookies = None
     fail = None  # (reason, error) when nothing usable was captured
 
+    # Hold the lock only for the browser session (launch → capture → close); the long
+    # yt-dlp download below runs unserialised.
+    _browser_lock.acquire()
     try:
         with sync_playwright() as p:
             try:
-                browser = _launch_chromium(p)
+                context = _launch_chromium(p)
             except Exception as e:
                 return {"success": False, "reason": "browser_launch_failed",
                         "error": f"Headless browser failed to launch — {_strip_ansi(str(e))}"}
             try:
-                context = browser.new_context(user_agent=_USER_AGENT)
                 page = context.new_page()
                 page.on("response", handle_response)
 
@@ -817,6 +858,7 @@ def _download_via_browser(m3u8_url: str, page_url: str, title: str, output_dir: 
 
                 if fail is None:
                     page.wait_for_timeout(5000)  # let Cloudflare settle
+                    _click_cloudflare_turnstile(page)
                     for selector in ["button.cf_18y", ".playaction", ".vjs-big-play-button", "[onclick*='cf18y']"]:
                         try:
                             el = page.query_selector(selector)
@@ -842,10 +884,12 @@ def _download_via_browser(m3u8_url: str, page_url: str, title: str, output_dir: 
                     else:
                         fail = _diagnose_no_media(page, url_hash)
             finally:
-                browser.close()
+                context.close()
     except Exception as e:
         return {"success": False, "reason": "browser_error",
                 "error": f"Headless browser fallback crashed — {_strip_ansi(str(e))}"}
+    finally:
+        _browser_lock.release()
 
     if not captured:
         reason, err = fail or ("no_media", "Browser fallback: no media stream detected")

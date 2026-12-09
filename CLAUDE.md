@@ -34,10 +34,15 @@ Run: `python run.py` (or `scrapescape.py`) → Uvicorn on `:8888`.
 The browser exists for one reason: **clear Cloudflare / let a JS player reveal its
 stream**, on *this* machine so `cf_clearance` is bound to the server's own IP.
 
-1. Launch Chromium (`_launch_chromium`): sandbox **on**, `--disable-dev-shm-usage`
-   (the real container fix); falls back to `--no-sandbox` only if the sandbox
-   can't start.
-2. Navigate, let Cloudflare settle, click known play/age-gate selectors.
+1. Launch a **persistent** Chromium context (`_launch_chromium`): **headful** when a
+   display is present (`DISPLAY` set — the service runs under `xvfb-run`), else
+   headless. Real/headful Chrome passes Cloudflare's "verify you are human" Turnstile
+   that headless trips. Profile dir (`_chromium_profile_dir`, override
+   `SCRAPESCAPE_CHROMIUM_PROFILE`) persists `cf_clearance` so later downloads skip the
+   challenge. Sandbox **on**, `--disable-dev-shm-usage` (the real container fix); falls
+   back to `--no-sandbox` only if the sandbox can't start.
+2. Navigate, let Cloudflare settle, best-effort click the Turnstile checkbox
+   (`_click_cloudflare_turnstile`, cross-origin iframe) + known play/age-gate selectors.
 3. Intercept responses and classify media URLs (`_classify_media_url`): HLS/DASH
    **manifest** (`.m3u8`/`.mpd`) preferred, else progressive (`.mp4`/…).
 4. Export the browser's cookies (`_write_netscape_cookies`) and hand the manifest
@@ -69,6 +74,22 @@ download and a resumed one are identical.
 - Playwright Chromium must be installed **in the venv**:
   `/srv/scrapescape/venv/bin/playwright install chromium` (plus OS deps). This
   was the original "no Chromium executable" failure.
+- **Headful under Xvfb (needed for Cloudflare Turnstile sites, e.g. spankbang).**
+  Headless Chromium is detected and forced into the interactive "verify you are
+  human" checkbox, which never passes on a server. Run the browser headful under a
+  virtual display:
+  ```bash
+  sudo apt install -y xvfb
+  systemctl cat scrapescape          # note the current ExecStart command
+  sudo systemctl edit scrapescape    # add a drop-in:
+  #   [Service]
+  #   ExecStart=
+  #   ExecStart=/usr/bin/xvfb-run -a <the existing ExecStart command verbatim>
+  sudo systemctl daemon-reload && sudo systemctl restart scrapescape
+  ```
+  With `DISPLAY` now set by `xvfb-run`, `_launch_chromium` goes headful automatically.
+  The persistent profile lives at `~deekaph/.cache/scrapescape/chromium` — delete it
+  to force a fresh challenge.
 - SQLite lives on a slow mount — `database.py` uses WAL + `timeout=30` +
   `synchronous=NORMAL`. Keep concurrency modest.
 
@@ -121,6 +142,11 @@ be reproduced from the dev box (no prod access, no journal, dev DB empty).
 
 ## Outstanding / site-specific limitations
 
+- Cloudflare Turnstile: headful-under-Xvfb + the persistent profile is best-effort.
+  Headful usually makes Turnstile invisible/auto-pass; if a site still demands the
+  interactive checkbox and `_click_cloudflare_turnstile` can't solve it, it reports
+  `cloudflare_challenge`. Confirmed working requires a live test on the prod box
+  (couldn't be reproduced from the dev checkout — no Xvfb, no prod IP).
 - If a site binds its stream to more than cookies (per-request signed headers, or
   a manifest URL only valid from the page's JS context), yt-dlp may still 403 even
   with the browser cookies. That is a genuine site limitation, now reported as
