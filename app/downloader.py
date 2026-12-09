@@ -786,8 +786,13 @@ def _diagnose_no_media(page, url_hash: str) -> tuple[str, str]:
         logger.warning("Browser: no media — title=%r url=%s cloudflare_wall=%s (screenshot: %s)",
                        ftitle, furl, cf, shot)
         if cf:
-            return "cloudflare_challenge", ("Cloudflare challenge was not passed — headless Chromium "
-                                            "is being detected and blocked")
+            mode = "headful Chrome (Xvfb)" if os.environ.get("DISPLAY") else "headless Chromium"
+            return "cloudflare_challenge", (
+                f"Cloudflare challenge was not passed — {mode} is still blocked. "
+                + ("Headful passes the browser fingerprint, so this is almost always a flagged "
+                   "datacenter/VPS IP — try a cleaner egress (residential VPN/proxy)."
+                   if os.environ.get("DISPLAY")
+                   else "Run the browser headful under Xvfb (see CLAUDE.md) — headless is detected."))
         return "no_media", ("page loaded but no HLS/DASH/progressive stream was requested — the player "
                             f"likely needs a login or a manual play interaction (screenshot: {shot})")
     except Exception as e:

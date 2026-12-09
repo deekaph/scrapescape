@@ -76,20 +76,45 @@ download and a resumed one are identical.
   was the original "no Chromium executable" failure.
 - **Headful under Xvfb (needed for Cloudflare Turnstile sites, e.g. spankbang).**
   Headless Chromium is detected and forced into the interactive "verify you are
-  human" checkbox, which never passes on a server. Run the browser headful under a
-  virtual display:
+  human" checkbox, which never passes on a server. `_launch_chromium` goes headful
+  whenever `DISPLAY` is set; give it a virtual display with a **dedicated Xvfb
+  service + a `DISPLAY` env drop-in**. Do NOT wrap ExecStart with `xvfb-run`: that
+  means retyping the uvicorn command, and a terminal that drops `--port 8888` on
+  paste silently lands the app on :8000 → 502 behind the proxy (this bit us).
+
   ```bash
-  sudo apt install -y xvfb
-  systemctl cat scrapescape          # note the current ExecStart command
-  sudo systemctl edit scrapescape    # add a drop-in:
-  #   [Service]
-  #   ExecStart=
-  #   ExecStart=/usr/bin/xvfb-run -a <the existing ExecStart command verbatim>
+  sudo apt install -y xvfb xauth
+
+  # 1. dedicated virtual display on :99 (runs as root; X socket in /tmp is shared)
+  sudo tee /etc/systemd/system/xvfb.service >/dev/null <<'UNIT'
+  [Unit]
+  Description=Xvfb for headful Chromium
+  After=network.target
+  [Service]
+  ExecStart=/usr/bin/Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp
+  Restart=on-failure
+  [Install]
+  WantedBy=multi-user.target
+  UNIT
+  sudo systemctl enable --now xvfb.service
+
+  # 2. point scrapescape at it — no ExecStart change, nothing to mangle
+  sudo tee /etc/systemd/system/scrapescape.service.d/zz-display.conf >/dev/null <<'DROP'
+  [Unit]
+  After=xvfb.service
+  Wants=xvfb.service
+  [Service]
+  Environment=DISPLAY=:99
+  DROP
   sudo systemctl daemon-reload && sudo systemctl restart scrapescape
   ```
-  With `DISPLAY` now set by `xvfb-run`, `_launch_chromium` goes headful automatically.
-  The persistent profile lives at `~deekaph/.cache/scrapescape/chromium` — delete it
-  to force a fresh challenge.
+  Heredocs hang if your terminal auto-indents the closing `UNIT`/`DROP` — then use
+  `printf '%s\n' '…' '…' | sudo tee <file>` instead. Verify:
+  `systemctl show scrapescape -p ExecStart` still ends in `--port 8888`,
+  `-p Environment` shows `DISPLAY=:99`, and the fallback logs
+  `Browser: launching headful (Xvfb) Chromium`. The scrapescape unit must NOT set
+  `PrivateTmp=true` (Xvfb's socket in `/tmp/.X11-unix` must be shared). Persistent
+  profile: `~deekaph/.cache/scrapescape/chromium` — delete to force a fresh challenge.
 - SQLite lives on a slow mount — `database.py` uses WAL + `timeout=30` +
   `synchronous=NORMAL`. Keep concurrency modest.
 
@@ -145,8 +170,14 @@ be reproduced from the dev box (no prod access, no journal, dev DB empty).
 - Cloudflare Turnstile: headful-under-Xvfb + the persistent profile is best-effort.
   Headful usually makes Turnstile invisible/auto-pass; if a site still demands the
   interactive checkbox and `_click_cloudflare_turnstile` can't solve it, it reports
-  `cloudflare_challenge`. Confirmed working requires a live test on the prod box
-  (couldn't be reproduced from the dev checkout — no Xvfb, no prod IP).
+  `cloudflare_challenge`.
+  **Live finding (2026-12-09, mfvs): spankbang still `cloudflare_challenge` even
+  headful.** Headful passes the browser fingerprint, so the remaining block is
+  almost certainly the server's **IP reputation** (datacenter/VPS egress is flagged
+  by Cloudflare regardless of the browser). The realistic fixes are egress-side, not
+  code: route mfvs through a residential VPN/proxy, or run the download from a host
+  on a cleaner IP. No amount of headless/headful tuning beats a blocked IP. (Pending
+  final confirmation that the fallback logged `headful (Xvfb)` and not `headless`.)
 - If a site binds its stream to more than cookies (per-request signed headers, or
   a manifest URL only valid from the page's JS context), yt-dlp may still 403 even
   with the browser cookies. That is a genuine site limitation, now reported as
