@@ -77,44 +77,33 @@ download and a resumed one are identical.
 - **Headful under Xvfb (needed for Cloudflare Turnstile sites, e.g. spankbang).**
   Headless Chromium is detected and forced into the interactive "verify you are
   human" checkbox, which never passes on a server. `_launch_chromium` goes headful
-  whenever `DISPLAY` is set; give it a virtual display with a **dedicated Xvfb
-  service + a `DISPLAY` env drop-in**. Do NOT wrap ExecStart with `xvfb-run`: that
-  means retyping the uvicorn command, and a terminal that drops `--port 8888` on
-  paste silently lands the app on :8000 → 502 behind the proxy (this bit us).
+  whenever `DISPLAY` is set. Run the service under **`xvfb-run`** via the committed
+  launcher `scripts/run-xvfb.sh` — `xvfb-run` keeps Xvfb and Chromium in the same
+  process tree so the X socket is always reachable (a *separate* `Xvfb` service fails
+  with "Missing X server or $DISPLAY" because Chromium can't reach the other service's
+  socket). The launch command lives in the script, in git — do NOT retype the uvicorn
+  line into a drop-in, that is how a dropped `--port 8888` silently ran the app on
+  :8000 → 502.
 
   ```bash
-  sudo apt install -y xvfb xauth
-
-  # 1. dedicated virtual display on :99 (runs as root; X socket in /tmp is shared)
-  sudo tee /etc/systemd/system/xvfb.service >/dev/null <<'UNIT'
-  [Unit]
-  Description=Xvfb for headful Chromium
-  After=network.target
-  [Service]
-  ExecStart=/usr/bin/Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp
-  Restart=on-failure
-  [Install]
-  WantedBy=multi-user.target
-  UNIT
-  sudo systemctl enable --now xvfb.service
-
-  # 2. point scrapescape at it — no ExecStart change, nothing to mangle
-  sudo tee /etc/systemd/system/scrapescape.service.d/zz-display.conf >/dev/null <<'DROP'
-  [Unit]
-  After=xvfb.service
-  Wants=xvfb.service
-  [Service]
-  Environment=DISPLAY=:99
-  DROP
+  sudo apt install -y xvfb xauth           # xauth is required; xvfb-run needs it
+  # ExecStart → the committed launcher (short, stable — no port to mangle):
+  printf '%s\n' '[Service]' 'ExecStart=' 'ExecStart=/srv/scrapescape/scripts/run-xvfb.sh' \
+    | sudo tee /etc/systemd/system/scrapescape.service.d/zz-xvfb.conf
+  # remove any earlier split-Xvfb / hand-edited attempts:
+  sudo systemctl disable --now xvfb.service 2>/dev/null || true
+  sudo rm -f /etc/systemd/system/xvfb.service \
+             /etc/systemd/system/scrapescape.service.d/zz-display.conf \
+             /etc/systemd/system/scrapescape.service.d/override.conf
   sudo systemctl daemon-reload && sudo systemctl restart scrapescape
   ```
-  Heredocs hang if your terminal auto-indents the closing `UNIT`/`DROP` — then use
-  `printf '%s\n' '…' '…' | sudo tee <file>` instead. Verify:
-  `systemctl show scrapescape -p ExecStart` still ends in `--port 8888`,
-  `-p Environment` shows `DISPLAY=:99`, and the fallback logs
-  `Browser: launching headful (Xvfb) Chromium`. The scrapescape unit must NOT set
-  `PrivateTmp=true` (Xvfb's socket in `/tmp/.X11-unix` must be shared). Persistent
-  profile: `~deekaph/.cache/scrapescape/chromium` — delete to force a fresh challenge.
+  Verify: `systemctl show scrapescape -p ExecStart` points at `run-xvfb.sh`, the tree
+  shows `xvfb-run → Xvfb → python …` (`systemctl status`), and a fallback download logs
+  `Browser: launching headful (Xvfb) Chromium`. Persistent profile:
+  `~deekaph/.cache/scrapescape/chromium` — delete to force a fresh challenge.
+  NOTE: residential egress matters. A flagged datacenter/VPS IP still gets the
+  Turnstile even headful; mfvs exits via a residential ISP, so headful is expected to
+  pass there.
 - SQLite lives on a slow mount — `database.py` uses WAL + `timeout=30` +
   `synchronous=NORMAL`. Keep concurrency modest.
 
