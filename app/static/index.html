@@ -32,7 +32,8 @@
         <div class="toolbar-row">
             <div class="url-input-group">
                 <input type="text" id="urlInput" placeholder="Paste URL to add to queue..." autocomplete="off">
-                <button id="addBtn" class="btn btn-primary" title="Add — completed file goes to Location 1 (default)">Add</button>
+                <button id="addBtn" class="btn btn-primary" title="Add — completed file goes to the Default destination">Add</button>
+                <button id="addLoc1Btn" class="btn btn-secondary" title="Add and move completed file to Location 1">&rarr; Loc 1</button>
                 <button id="addLoc2Btn" class="btn btn-secondary" title="Add and move completed file to Location 2">&rarr; Loc 2</button>
             </div>
             <button id="importBtn" class="btn btn-secondary">Import Bookmarks</button>
@@ -49,6 +50,13 @@
                 <label>Per site:</label>
                 <input type="range" id="perSiteSlider" min="1" max="10" value="2">
                 <span id="perSiteValue">2</span>
+            </div>
+            <div class="control-group" title="Where every completed download goes unless you pick Location 1/2 (Add, extension, bookmarks, playlists, retries)">
+                <label>Default destination:</label>
+                <input type="text" id="defaultDir" placeholder="Not set — completed downloads stay in the working folder" class="move-dir-input">
+                <button id="defaultSetBtn" class="btn btn-small">Set</button>
+                <button id="defaultBrowseBtn" class="btn btn-small">Browse</button>
+                <button id="defaultFromLoc1Btn" class="btn btn-small" style="display:none" title="Earlier versions sent Add to Location 1. Click to keep that.">Use Location 1</button>
             </div>
             <div class="control-group">
                 <label>Location 1:</label>

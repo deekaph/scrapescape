@@ -106,6 +106,7 @@ class MusicManager:
         self.max_concurrent = 3
         self._semaphore = asyncio.Semaphore(3)
         self._running = False
+        self._stopping = False
         self._paused = True  # Start paused — user must explicitly start
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_task: asyncio.Task | None = None
@@ -137,14 +138,26 @@ class MusicManager:
         logger.info("Music downloads paused")
         await self.broadcast({"type": "music_queue_update"})
 
-    async def stop(self):
+    async def stop(self, timeout: float = 30.0):
+        """Graceful, idempotent shutdown: stop the loop, flag running tracks so their
+        yt-dlp hooks bail out, requeue them, and wait up to `timeout`s for the threads."""
+        self._stopping = True
         self._running = False
-        if self._loop_task:
+        if self._loop_task and not self._loop_task.done():
             self._loop_task.cancel()
-            try:
-                await self._loop_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._loop_task, return_exceptions=True)
+        tasks = [t for t in self._active_downloads.values() if not t.done()]
+        for did in self._active_downloads:
+            self._cancel_flags[did] = True
+        if tasks:
+            # Don't cancel the tasks up front: their finally pops the cancel flag, and
+            # cancelling an asyncio task does not stop its executor thread anyway.
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+            for t in pending:
+                t.cancel()  # row stays 'downloading'; start() requeues it next boot
+            await asyncio.gather(*pending, return_exceptions=True)
+            if pending:
+                logger.warning("%d music thread(s) still running at shutdown", len(pending))
 
     def set_concurrency(self, n: int):
         n = max(1, min(10, n))
@@ -204,8 +217,8 @@ class MusicManager:
                     None, self._do_download, dl
                 )
 
-                if self._cancel_flags.get(download_id):
-                    return
+                if self._cancel_flags.get(download_id) and not self._stopping:
+                    return  # cancelled by user; cancel_one already marked it
 
                 db.music_update_status(
                     download_id, "completed",
@@ -229,6 +242,10 @@ class MusicManager:
                 self._consecutive_failures = 0
 
             except Exception as e:
+                if self._stopping:
+                    # Interrupted by shutdown, not a real failure: requeue for next boot.
+                    db.music_update_status(download_id, "queued", progress=0.0, error_message="")
+                    return
                 error_msg = _strip_ansi(str(e))
                 logger.error(f"Music download failed: {url} — {error_msg}")
 

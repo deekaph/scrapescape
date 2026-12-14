@@ -15,7 +15,9 @@ it finds the media, downloads it, and dedups against a SQLite history.
 - `browser-extension/` — MV3 companion; POSTs to `/api/queue` with an
   `X-Scrapescape-Extension` header guard.
 
-Run: `python run.py` (or `scrapescape.py`) → Uvicorn on `:8888`.
+Run: `python scrapescape.py` → Uvicorn on `:8888` (single process, no reloader,
+`lifespan="on"` so a failed startup exits 3). Dev hot-reload: `uvicorn app.main:app --reload`.
+Production layout/systemd/Caddy: `docs/DEPLOYMENT.md`.
 
 ### Video download flow (`_do_download`)
 
@@ -66,6 +68,19 @@ Failure results carry a `reason` code for logs/tests: `browser_unavailable`,
 the original page URL. True byte-level continuation only happens inside yt-dlp
 (`continuedl`, `.part`). There is no separate "resume discovery" path — a fresh
 download and a resumed one are identical.
+
+**Threads vs tasks.** `_do_download` runs in `asyncio.to_thread`; cancelling the
+wrapper task does NOT stop the thread. The thread's future is kept in
+`DownloadManager._workers` (behind `asyncio.shield`), and threads stop
+cooperatively when `_cancel_flag[url]` is set (yt-dlp progress hooks raise). A re-run
+of the same download waits for any previous thread and clears the stale flag first.
+`stop()` (app shutdown) marks in-flight rows `paused`, flags their threads, waits up to
+30 s. `MusicManager.stop()` requeues interrupted tracks.
+
+**Destinations.** Work happens in `<app>/downloads`; on success the file moves to
+`dest_dir` (Location 1/2, per download) else `move_to_dir` (UI "Default destination")
+else stays put. `_move_to_destination` never overwrites (`name (1).ext`); a failed move
+leaves the file in place and sets `error_message` on the *completed* row.
 
 ## Deployment (production: host `mfvs`, Proxmox VM on Sirius)
 
@@ -185,6 +200,7 @@ No pytest in the venv. Offline self-checks, run directly:
 ```bash
 .venv/bin/python -m app.downloader            # in-module _demo* checks
 .venv/bin/python tests/test_browser_fallback.py
+.venv/bin/python tests/test_lifecycle.py      # shutdown, exit status, destinations
 ```
 
 ## Conventions

@@ -116,6 +116,12 @@ def init_db():
         _migrate_add_column(conn, "playlists", "own_folder", "INTEGER DEFAULT 0")
         _migrate_add_column(conn, "music_downloads", "one_hit_wonder", "INTEGER DEFAULT 0")
         _migrate_add_column(conn, "music_downloads", "album_artist", "TEXT DEFAULT ''")
+        # Completed rows now show error_message (move failures); older versions left
+        # the transient-retry note behind on rows that later succeeded.
+        conn.execute(
+            "UPDATE downloads SET error_message = '' WHERE status = 'completed' "
+            "AND error_message LIKE 'Network error — retrying%'"
+        )
 
         # Default settings
         conn.execute("""

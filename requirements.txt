@@ -4,3 +4,5 @@ yt-dlp>=2024.01.01
 curl_cffi>=0.10,<0.15
 playwright>=1.40.0
 ytmusicapi>=1.5.0
+mutagen>=1.47           # yt-dlp EmbedThumbnail for mp3/opus/flac/m4a (music tab)
+python-multipart>=0.0.9 # FastAPI UploadFile/Form (cookies upload)

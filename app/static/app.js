@@ -114,6 +114,8 @@ async function loadSettings() {
     perSiteValue.textContent = settings.max_per_site || 2;
     loc1Dir.value = settings.location_1_dir || "";
     loc2Dir.value = settings.location_2_dir || "";
+    $("#defaultDir").value = settings.move_to_dir || "";
+    updateDefaultHint();
 }
 
 // --- WebSocket ---
@@ -274,7 +276,7 @@ function updateStatusChange(msg) {
         dl.status = msg.status;
         if (msg.title) dl.title = msg.title;
         if (msg.filename) dl.filename = msg.filename;
-        if (msg.error) dl.error_message = msg.error;
+        if ("error" in msg) dl.error_message = msg.error;  // "" clears a stale retry note
         if (msg.started_at) dl._started_at = new Date(msg.started_at).getTime();
         // If transitioning to downloading and no start time yet, set it now
         if (msg.status === "downloading" && !dl._started_at) {
@@ -459,6 +461,7 @@ function renderCompletedItem(dl) {
             <div class="dl-info">
                 <div class="dl-title">${site ? `<span class="dl-site">${escHtml(site)}</span> ` : ""}${escHtml(dl.title || "Unknown")}</div>
                 ${dir ? `<div class="dl-filepath">${escHtml(dir)}</div>` : ""}
+                ${dl.error_message ? `<div class="dl-error">${escHtml(dl.error_message)}</div>` : ""}
                 ${ts ? `<div class="dl-timestamp">Completed: ${ts}</div>` : ""}
             </div>
             <div class="dl-actions">
@@ -686,12 +689,14 @@ function copyToClipboard(text) {
 }
 
 // --- Download actions ---
-async function addUrl(location = 1) {
+async function addUrl(location = 0) {
     const url = urlInput.value.trim();
     if (!url) return;
-    // Location 1 is the default; only warn for an unset Location 2 (an explicit choice).
-    if (location === 2 && !loc2Dir.value.trim()) return toast("Set a folder for Location 2 first", "error");
-    const btn = location === 2 ? $("#addLoc2Btn") : addBtn;
+    // 0 = Default destination; Location 1/2 are explicit choices, so they must be set.
+    if (location && !(location === 1 ? loc1Dir : loc2Dir).value.trim()) {
+        return toast(`Set a folder for Location ${location} first`, "error");
+    }
+    const btn = location ? $(`#addLoc${location}Btn`) : addBtn;
     const label = btn.textContent;
     btn.disabled = true;
     btn.textContent = "Checking...";
@@ -928,26 +933,37 @@ async function setPerSite(val) {
     });
 }
 
-// --- Download locations (per-download destinations) ---
+// --- Download destinations ---
+// slot 0 = Default destination (move_to_dir): every download without an explicit
+// Location. Slots 1/2 = per-download overrides chosen with the → Loc buttons.
+const locInput = (slot) => [$("#defaultDir"), loc1Dir, loc2Dir][slot];
+const locName = (slot) => (slot ? `Location ${slot}` : "Default destination");
+
 async function setLocation(slot) {
-    const input = slot === 1 ? loc1Dir : loc2Dir;
-    const dir = input.value.trim();
-    const result = await api("/api/settings/location", {
-        method: "POST",
-        body: JSON.stringify({ slot, directory: dir }),
-    });
+    const dir = locInput(slot).value.trim();
+    const result = slot
+        ? await api("/api/settings/location", { method: "POST", body: JSON.stringify({ slot, directory: dir }) })
+        : await api("/api/settings/move-to", { method: "POST", body: JSON.stringify({ directory: dir }) });
     if (result.error) {
         toast(result.error, "error");
     } else {
-        toast(dir ? `Location ${slot}: ${dir}` : `Location ${slot} cleared`, "success");
+        toast(dir ? `${locName(slot)}: ${dir}` : `${locName(slot)} cleared`, "success");
     }
+    updateDefaultHint();
 }
 
 async function browseForLocation(slot) {
     openFolderBrowser((path) => {
-        (slot === 1 ? loc1Dir : loc2Dir).value = path;
+        locInput(slot).value = path;
         setLocation(slot);
     });
+}
+
+// Earlier versions routed "Add" to Location 1. If the default is unset but Location 1
+// is, offer a one-click way to keep that — never changed behind the user's back.
+function updateDefaultHint() {
+    const show = !$("#defaultDir").value.trim() && loc1Dir.value.trim();
+    $("#defaultFromLoc1Btn").style.display = show ? "" : "none";
 }
 
 // --- Start/Pause/Resume/Cancel ---
@@ -1126,7 +1142,14 @@ function setupTabs() {
 
 // --- Event binding ---
 function bindEvents() {
-    addBtn.addEventListener("click", () => addUrl(1));
+    addBtn.addEventListener("click", () => addUrl(0));
+    $("#addLoc1Btn").addEventListener("click", () => addUrl(1));
+    $("#defaultSetBtn").addEventListener("click", () => setLocation(0));
+    $("#defaultBrowseBtn").addEventListener("click", () => browseForLocation(0));
+    $("#defaultFromLoc1Btn").addEventListener("click", () => {
+        $("#defaultDir").value = loc1Dir.value.trim();
+        setLocation(0);
+    });
     urlInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") addUrl();
     });
