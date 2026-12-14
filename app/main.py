@@ -99,22 +99,35 @@ async def _janitor_loop():
 @app.on_event("startup")
 async def startup():
     global dl_manager, music_manager, _event_loop
-    _event_loop = asyncio.get_event_loop()
+    _event_loop = asyncio.get_running_loop()
     db.init_db()
     dl_manager = DownloadManager(ws_manager.broadcast)
     await dl_manager.start()
     music_manager = MusicManager(ws_manager.broadcast)
     await music_manager.start()
-    asyncio.create_task(_janitor_loop())
-    logger.info("ScrapeScape started on http://127.0.0.1:8888")
+    global _janitor_task
+    _janitor_task = asyncio.create_task(_janitor_loop())  # keep a ref: bare tasks can be GC'd
+    logger.info("ScrapeScape started")
+
+
+_janitor_task: asyncio.Task | None = None
 
 
 @app.on_event("shutdown")
 async def shutdown():
-    if dl_manager:
-        await dl_manager.stop()
-    if music_manager:
-        await music_manager.stop()
+    if _janitor_task:
+        _janitor_task.cancel()
+        await asyncio.gather(_janitor_task, return_exceptions=True)
+    # Both managers wind down their threads in parallel — one shared stop budget,
+    # well inside systemd's default TimeoutStopSec=90.
+    results = await asyncio.gather(
+        *(m.stop() for m in (dl_manager, music_manager) if m),
+        return_exceptions=True,  # one manager failing must not skip the other's stop
+    )
+    for r in results:
+        if isinstance(r, BaseException):
+            logger.error("Shutdown error: %r", r)
+    logger.info("ScrapeScape shut down")
 
 
 # --- Static files ---

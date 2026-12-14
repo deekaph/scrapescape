@@ -927,6 +927,43 @@ def _get_domain(url: str) -> str:
         return "unknown"
 
 
+def _unique_path(path: str) -> str:
+    """`path`, or `name (1).ext`, `name (2).ext`… — never an existing file."""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    n = 1
+    while os.path.exists(f"{base} ({n}){ext}"):
+        n += 1
+    return f"{base} ({n}){ext}"
+
+
+def _move_to_destination(src: str, dest_root: str, subfolder: str = "") -> tuple[str, str]:
+    """Move a finished file into dest_root[/subfolder] without overwriting anything.
+    Returns (actual_path, error); on failure the file stays at `src` and error says why."""
+    if not dest_root or not src:
+        return src, ""
+    if not os.path.isdir(dest_root):
+        return src, f"Destination not available ({dest_root}) — file left in working folder"
+    dest = None
+    try:
+        dest_dir = os.path.join(dest_root, subfolder) if subfolder else dest_root
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = _unique_path(os.path.join(dest_dir, os.path.basename(src)))
+        shutil.move(src, dest)
+        logger.info("Moved %s -> %s", src, dest)
+        return dest, ""
+    except Exception as e:
+        # Cross-device move = copy+delete; a failed copy leaves a partial at dest.
+        if dest and os.path.exists(src) and os.path.exists(dest):
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+        logger.warning("Failed to move %s to %s: %s", src, dest_root, e)
+        return src, f"Move to {dest_root} failed ({e}) — file left in working folder"
+
+
 def check_playlist(url: str) -> dict | None:
     """Check if a URL is a playlist without downloading. Returns playlist info or None."""
     try:
@@ -1004,22 +1041,57 @@ class DownloadManager:
         self._retry_not_before: dict[int, float] = {}  # download ID -> monotonic time to retry after
         self._running = False
         self._paused = False
+        self._stopping = False
         self._loop = None
+        self._loop_task: asyncio.Task | None = None
+        # download ID -> future of the to_thread worker. Cancelling the asyncio task
+        # does NOT stop its thread, so we keep the thread's future to await it.
+        self._workers: dict[int, asyncio.Future] = {}
         self._queue_event = asyncio.Event()
 
     async def start(self):
+        if self._stopping:
+            return
         if self._running:
             if self._paused:
                 await self.resume_all()
             return
         self._running = True
         self._paused = False
-        self._loop = asyncio.get_event_loop()
+        self._loop = asyncio.get_running_loop()
         # Reset any downloads stuck in 'downloading' from a crash
         for dl in db.get_by_status("downloading"):
             db.update_status(dl["id"], "paused")
-        asyncio.create_task(self._process_loop())
+        self._loop_task = asyncio.create_task(self._process_loop())
         logger.info("DownloadManager started (max_concurrent=%d)", self.max_concurrent)
+
+    async def stop(self, timeout: float = 30.0):
+        """Graceful, idempotent shutdown. Stops the queue loop, marks in-flight
+        downloads 'paused' (partials kept; `start()` re-runs them next boot), signals
+        their threads to bail out via `_cancel_flag`, and waits up to `timeout`s for
+        those threads to exit."""
+        self._stopping = True
+        self._running = False
+        self.notify_queue()
+        # Signal worker threads first: yt-dlp hooks raise on the next progress tick.
+        for dl in db.get_by_status("downloading"):
+            _cancel_flag[dl["url"]] = True
+        tasks = list(self.active_tasks.values())
+        if self._loop_task and not self._loop_task.done():
+            tasks.append(self._loop_task)
+        for t in tasks:
+            t.cancel()  # wrapper's CancelledError path marks the row paused + frees slots
+        await asyncio.gather(*tasks, return_exceptions=True)
+        workers = [w for w in self._workers.values() if not w.done()]
+        if workers:
+            logger.info("Waiting up to %ss for %d download thread(s) to stop", timeout, len(workers))
+            _, pending = await asyncio.wait(workers, timeout=timeout)
+            if pending:
+                # ponytail: threads can't be killed; the rows are already 'paused' and
+                # .part files stay, so a hard kill after this only costs a re-run.
+                logger.warning("%d download thread(s) still running at shutdown; "
+                               "partials kept, they resume on next start", len(pending))
+        logger.info("DownloadManager stopped")
 
     async def pause(self):
         """Pause all active downloads immediately."""
@@ -1116,6 +1188,8 @@ class DownloadManager:
     async def start_now(self, download_id: int, location: int = 0):
         """Start a specific download immediately, bypassing the concurrency limit.
         location 1/2 routes the finished file to the configured Location dir."""
+        if self._stopping:
+            return
         # Include paused items — otherwise starting one after "Pause All" is a silent no-op.
         candidates = db.get_by_status("queued") + db.get_by_status("pending") + db.get_by_status("paused")
         items = [d for d in candidates if d["id"] == download_id]
@@ -1234,7 +1308,14 @@ class DownloadManager:
         _skip_semaphore_release = False
         if domain is None:
             domain = _get_domain(item["url"])
+        finished = False  # row reached a terminal state; a late cancel must not re-pause it
         try:
+            # A thread from an earlier pause of this same download may still be
+            # winding down (it saw _cancel_flag); never run two on one .part file.
+            prev = self._workers.get(download_id)
+            if prev and not prev.done():
+                await asyncio.wait([prev])  # wait() never raises prev's exception
+            _cancel_flag.pop(item["url"], None)  # stale flag would kill this fresh run
             start_time = datetime.now(timezone.utc).isoformat()
             db.update_status(download_id, "downloading")
             await self.broadcast({
@@ -1244,7 +1325,17 @@ class DownloadManager:
                 "started_at": start_time,
             })
 
-            result = await asyncio.to_thread(self._do_download, item)
+            worker = asyncio.ensure_future(asyncio.to_thread(self._do_download, item))
+            self._workers[download_id] = worker
+
+            def _reap(f, i=download_id):
+                f.cancelled() or f.exception()  # retrieve, so no "never retrieved" noise
+                if self._workers.get(i) is f:
+                    del self._workers[i]
+            worker.add_done_callback(_reap)
+            # shield: cancelling this task (pause/stop) leaves `worker` tracking the thread.
+            result = await asyncio.shield(worker)
+            finished = True
 
             if result.get("is_playlist"):
                 db.update_status(
@@ -1274,7 +1365,7 @@ class DownloadManager:
                     safe_title = re.sub(r'[<>:"/\\|?*]', '_', custom_title)[:150]
                     ext = os.path.splitext(saved_path)[1]
                     new_name = f"{safe_title}{ext}"
-                    new_path = os.path.join(os.path.dirname(saved_path), new_name)
+                    new_path = _unique_path(os.path.join(os.path.dirname(saved_path), new_name))
                     try:
                         os.rename(saved_path, new_path)
                         saved_path = new_path
@@ -1285,6 +1376,11 @@ class DownloadManager:
                 self._retry_counts.pop(download_id, None)
                 self._retry_not_before.pop(download_id, None)
                 final_title = custom_title or result.get("title", "")
+                # Per-download destination (Location 1/2 buttons) wins; else the
+                # default destination (move_to_dir); empty = stay in working folder.
+                move_dir = item.get("dest_dir") or db.get_setting("move_to_dir")
+                saved_path, move_error = _move_to_destination(saved_path, move_dir, item.get("subfolder", ""))
+                # Record where the file actually is; a failed move is surfaced in the UI.
                 db.update_status(
                     download_id,
                     "completed",
@@ -1293,26 +1389,8 @@ class DownloadManager:
                     filesize=result.get("filesize", ""),
                     progress=100.0,
                     completed_at=now,
+                    error_message=move_error,
                 )
-                # Per-download destination (from "Download to Location N" buttons) wins;
-                # else fall back to the global move-to setting.
-                move_dir = item.get("dest_dir") or db.get_setting("move_to_dir")
-                if move_dir and os.path.isdir(move_dir) and saved_path:
-                    try:
-                        # Preserve subfolder structure
-                        subfolder = item.get("subfolder", "")
-                        if subfolder:
-                            dest_dir = os.path.join(move_dir, subfolder)
-                            os.makedirs(dest_dir, exist_ok=True)
-                        else:
-                            dest_dir = move_dir
-                        dest = os.path.join(dest_dir, os.path.basename(saved_path))
-                        shutil.move(saved_path, dest)
-                        saved_path = dest
-                        db.update_status(download_id, "completed", filename=dest)
-                        logger.info("Moved %s -> %s", result["filepath"], dest)
-                    except Exception as e:
-                        logger.warning("Failed to move file: %s", e)
 
                 await self.broadcast({
                     "type": "status_change",
@@ -1320,17 +1398,20 @@ class DownloadManager:
                     "status": "completed",
                     "title": final_title,
                     "filename": saved_path,
+                    "error": move_error,
                 })
             else:
                 await self._fail_or_retry(download_id, item, result.get("error", "Unknown error"))
         except asyncio.CancelledError:
             was_individual = download_id in self._individually_paused
             self._individually_paused.discard(download_id)
-            db.update_status(download_id, "paused")
-            await self.broadcast({
-                "type": "status_change", "id": download_id, "status": "paused"
-            })
-            if was_individual:
+            if not finished:
+                db.update_status(download_id, "paused")
+                if not self._stopping:  # sockets are closing during shutdown
+                    await self.broadcast({
+                        "type": "status_change", "id": download_id, "status": "paused"
+                    })
+            if was_individual and not self._stopping:
                 _skip_semaphore_release = True
         except Exception as e:
             clean_err = _strip_ansi(str(e))
@@ -1487,6 +1568,9 @@ class DownloadManager:
         _last_progress_broadcast = [0.0]  # monotonic time of last WS broadcast
 
         def progress_hook(d):
+            # Pause/shutdown: bail out of this thread; yt-dlp keeps the .part for a re-run.
+            if _cancel_flag.get(url):
+                raise Exception("Download cancelled")
             if d["status"] == "downloading":
                 # Send title on first progress update (extraction is done)
                 if not _title_sent[0]:

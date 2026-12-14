@@ -8,8 +8,9 @@
 # uvicorn command in a drop-in — that is how a dropped `--port 8888` silently ran the
 # app on :8000 → 502. The command lives here, in version control, correct once.
 #
-# Needs: xvfb + xauth installed. Port overridable via SCRAPESCAPE_PORT.
+# Needs: xvfb + xauth installed. Host/port via SCRAPESCAPE_HOST / SCRAPESCAPE_PORT
+# (read by scrapescape.py — the single place the server is configured). xvfb-run
+# returns the app's exit status, so a failed startup reaches systemd as non-zero.
 set -e
 cd "$(dirname "$0")/.."
-exec xvfb-run -a venv/bin/python -m uvicorn app.main:app \
-    --host 0.0.0.0 --port "${SCRAPESCAPE_PORT:-8888}"
+exec xvfb-run -a venv/bin/python scrapescape.py

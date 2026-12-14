@@ -21,7 +21,7 @@ It uses yt-dlp as the primary download engine, which supports thousands of sites
 - **Duration filtering** — download only videos over a minimum length (handy for skipping previews)
 - **Download history** — persistent SQLite database tracks everything you've downloaded, survives restarts, prevents duplicates even after files are moved
 - **Pause/resume** — pause all or individual downloads, resume where you left off
-- **Move completed files** — auto-move finished downloads to a directory of your choice with a browse picker, preserves subfolder structure
+- **Destinations** — downloads run in a working folder and finished files move to the **Default destination** (or Location 1/2, chosen per download). Subfolders are preserved, existing files are never overwritten, and a failed move is shown on the item
 - **Rename while downloading** — click a title in active downloads to change the filename before it saves
 - **Disk space monitoring** — shows drive usage, auto-pauses downloads when the target drive hits 90%
 - **Fallback scraping** — for unsupported sites, scrapes the page for video URLs, handles HLS streams, and uses a headless browser as a last resort
@@ -53,6 +53,8 @@ Python packages (installed via pip):
 - curl_cffi — browser TLS fingerprint impersonation for sites that block bots
 - playwright — headless browser fallback for Cloudflare-protected streams (optional but recommended)
 - ytmusicapi — music service API for artist discography extraction
+- mutagen — thumbnail/tag embedding for music files
+- python-multipart — file uploads (cookies)
 
 ## Setup
 
@@ -62,8 +64,11 @@ pip install -r requirements.txt
 # Only needed if you want the headless browser fallback
 playwright install chromium
 
-python run.py
+python scrapescape.py
 ```
+
+For a production install (systemd, persistent storage, reverse proxy), see
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 Then open **http://127.0.0.1:8888** in your browser, or access it from any device on your LAN via the host machine's IP (e.g. `http://192.168.x.x:8888`). The UI has two tabs at the top: **Video** and **Music**.
 
