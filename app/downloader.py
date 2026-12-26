@@ -268,7 +268,12 @@ def _best_playlist_title(info: dict, url: str) -> str:
     return url
 
 
-_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+# cf_clearance is bound to the exact UA that earned it. Default to a plain Chrome UA,
+# but let the single user match whatever browser produced their cookies.txt (e.g. Brave
+# on Linux reports "X11; Linux x86_64"); a mismatch 403s on Cloudflare sites despite a
+# valid cookie. Set SCRAPESCAPE_USER_AGENT to the UA from that browser's about page.
+_USER_AGENT = os.environ.get("SCRAPESCAPE_USER_AGENT") or \
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 # Patterns to find video URLs in page source — ordered by specificity
 _VIDEO_PATTERNS = [
@@ -789,8 +794,10 @@ def _diagnose_no_media(page, url_hash: str) -> tuple[str, str]:
             mode = "headful Chrome (Xvfb)" if os.environ.get("DISPLAY") else "headless Chromium"
             return "cloudflare_challenge", (
                 f"Cloudflare challenge was not passed — {mode} is still blocked. "
-                + ("Headful passes the browser fingerprint, so this is almost always a flagged "
-                   "datacenter/VPS IP — try a cleaner egress (residential VPN/proxy)."
+                + ("An automated browser trips Turnstile even headful. Easiest fix: load the "
+                   "page in your own browser (same egress IP), export its cookies.txt and set "
+                   "SCRAPESCAPE_USER_AGENT to that browser's UA so the cf_clearance cookie "
+                   "validates — then the primary yt-dlp path pulls it directly (see CLAUDE.md)."
                    if os.environ.get("DISPLAY")
                    else "Run the browser headful under Xvfb (see CLAUDE.md) — headless is detected."))
         return "no_media", ("page loaded but no HLS/DASH/progressive stream was requested — the player "

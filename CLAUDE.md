@@ -116,9 +116,11 @@ leaves the file in place and sets `error_message` on the *completed* row.
   shows `xvfb-run → Xvfb → python …` (`systemctl status`), and a fallback download logs
   `Browser: launching headful (Xvfb) Chromium`. Persistent profile:
   `~deekaph/.cache/scrapescape/chromium` — delete to force a fresh challenge.
-  NOTE: residential egress matters. A flagged datacenter/VPS IP still gets the
-  Turnstile even headful; mfvs exits via a residential ISP, so headful is expected to
-  pass there.
+  NOTE: headful alone does NOT beat Turnstile here. mfvs egresses via a residential
+  ISP (shared NAT with the user's laptop, which loads these sites fine), so IP
+  reputation is not the wall — an automated Playwright/Chromium still trips Turnstile
+  even headful. The working path is cookies from the user's own browser: see "Cloudflare
+  Turnstile" under Outstanding.
 - SQLite lives on a slow mount — `database.py` uses WAL + `timeout=30` +
   `synchronous=NORMAL`. Keep concurrency modest.
 
@@ -175,13 +177,22 @@ be reproduced from the dev box (no prod access, no journal, dev DB empty).
   Headful usually makes Turnstile invisible/auto-pass; if a site still demands the
   interactive checkbox and `_click_cloudflare_turnstile` can't solve it, it reports
   `cloudflare_challenge`.
-  **Live finding (2026-12-09, mfvs): spankbang still `cloudflare_challenge` even
-  headful.** Headful passes the browser fingerprint, so the remaining block is
-  almost certainly the server's **IP reputation** (datacenter/VPS egress is flagged
-  by Cloudflare regardless of the browser). The realistic fixes are egress-side, not
-  code: route mfvs through a residential VPN/proxy, or run the download from a host
-  on a cleaner IP. No amount of headless/headful tuning beats a blocked IP. (Pending
-  final confirmation that the fallback logged `headful (Xvfb)` and not `headless`.)
+  **Live finding (2026-12-26, mfvs): spankbang AND missav still `cloudflare_challenge`
+  with the fallback confirmed launching `headful (Xvfb)`.** The earlier "flagged
+  datacenter IP" theory is WRONG: mfvs egresses via residential Telus, shared NAT with
+  the user's laptop (Brave on Debian) which loads these sites fine. Same IP — so the
+  wall is the **automated-browser fingerprint** (Playwright drives Chromium with
+  `navigator.webdriver` + CDP; Turnstile is built to catch exactly that). Chasing it
+  with stealth patches is an arms race, and shades into evading bot-detection — don't.
+  **Working path = use the user's own browser session, skip the automated browser:**
+  1. In the browser that already loads the site (same egress IP), open the video page
+     so `cf_clearance` is set, then export `cookies.txt` (a "Get cookies.txt" extension).
+  2. Set `SCRAPESCAPE_USER_AGENT` to that browser's exact UA (`brave://version`) — a
+     `cf_clearance` is UA-bound, and the default UA is Windows Chrome, so a Linux-Brave
+     cookie is rejected without this. The constant now reads this env (`downloader.py`).
+  3. Upload the cookies via the UI. The **primary** yt-dlp path (curl_cffi impersonate
+     handles the TLS/JA3 fingerprint; matching UA + same-IP cf_clearance) then fetches
+     directly — Turnstile never runs. The browser fallback is not the tool for CF sites.
 - If a site binds its stream to more than cookies (per-request signed headers, or
   a manifest URL only valid from the page's JS context), yt-dlp may still 403 even
   with the browser cookies. That is a genuine site limitation, now reported as
