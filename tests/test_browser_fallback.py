@@ -69,7 +69,36 @@ def test_write_netscape_cookies(tmp_tag="pytest"):
         os.remove(path)
 
 
+def test_load_cookies_for_browser():
+    # Round-trip: serialise cookies to a Netscape file, then parse it back into the
+    # Playwright add_cookies() shape the browser fallback injects before navigating.
+    cookies = [
+        {"name": "cf_clearance", "value": "secret1", "domain": ".surrit.com",
+         "path": "/", "secure": True, "httpOnly": True, "expires": 1999999999},
+        {"name": "sess", "value": "secret2", "domain": "missav.ws",
+         "path": "/app", "secure": False, "httpOnly": False, "expires": -1},
+    ]
+    path = d._write_netscape_cookies(cookies, "pytest_inject")
+    try:
+        loaded = d._load_cookies_for_browser(path)
+        by_name = {c["name"]: c for c in loaded}
+        assert set(by_name) == {"cf_clearance", "sess"}, by_name
+        cf = by_name["cf_clearance"]
+        assert cf["value"] == "secret1"
+        assert cf["domain"] == ".surrit.com"
+        assert cf["secure"] is True
+        assert cf["expires"] == 1999999999
+        # Playwright requires name + (domain,path); every row must carry them.
+        for c in loaded:
+            assert c["name"] and c["domain"] and c["path"]
+    finally:
+        os.remove(path)
+    # A missing/invalid file degrades to [] (injection is best-effort), never raises.
+    assert d._load_cookies_for_browser("/nonexistent/cookies.txt") == []
+
+
 if __name__ == "__main__":
     test_classify_media_url()
     test_write_netscape_cookies()
+    test_load_cookies_for_browser()
     print("browser-fallback self-checks passed")

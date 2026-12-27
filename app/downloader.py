@@ -268,12 +268,13 @@ def _best_playlist_title(info: dict, url: str) -> str:
     return url
 
 
-# cf_clearance is bound to the exact UA that earned it. Default to a plain Chrome UA,
-# but let the single user match whatever browser produced their cookies.txt (e.g. Brave
-# on Linux reports "X11; Linux x86_64"); a mismatch 403s on Cloudflare sites despite a
-# valid cookie. Set SCRAPESCAPE_USER_AGENT to the UA from that browser's about page.
+# cf_clearance is bound to the exact UA that earned it, so the server must send the SAME
+# UA as the browser that produced cookies.txt, or Cloudflare sites 403 despite a valid
+# cookie. ponytail: single-user tool — the default just *is* the user's browser (Brave on
+# Debian). Override with SCRAPESCAPE_USER_AGENT when it changes (e.g. after a Brave update,
+# copy the string from brave://version).
 _USER_AGENT = os.environ.get("SCRAPESCAPE_USER_AGENT") or \
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 
 # Patterns to find video URLs in page source — ordered by specificity
 _VIDEO_PATTERNS = [
@@ -730,6 +731,32 @@ def _write_netscape_cookies(cookies: list, tag: str) -> str:
     return path
 
 
+def _load_cookies_for_browser(path: str) -> list:
+    """Parse the user's Netscape cookies.txt into Playwright add_cookies() dicts, so the
+    browser starts already carrying the Cloudflare clearance. Automated Chromium can't pass
+    Turnstile itself, but a valid cf_clearance (same UA + same egress IP) means no challenge
+    runs. Best-effort: returns [] on any problem. Caller passes these before navigating."""
+    if not valid_cookies_file(path):
+        return []
+    import http.cookiejar
+    jar = http.cookiejar.MozillaCookieJar(path)
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception as e:
+        logger.debug("Browser: could not parse cookies.txt for injection (%s)", _strip_ansi(str(e)))
+        return []
+    out = []
+    for c in jar:
+        if not c.name or c.domain is None:
+            continue
+        ck = {"name": c.name, "value": c.value or "", "domain": c.domain,
+              "path": c.path or "/", "secure": bool(c.secure)}
+        if c.expires:
+            ck["expires"] = int(c.expires)
+        out.append(ck)
+    return out
+
+
 def _chromium_profile_dir() -> str:
     """Persistent Chromium profile. Once Cloudflare clears (a human/Turnstile pass),
     cf_clearance lives here so later downloads skip the challenge. Override with
@@ -821,7 +848,7 @@ def _download_via_browser(m3u8_url: str, page_url: str, title: str, output_dir: 
                          "install it: pip install playwright && playwright install chromium"}
 
     url_hash = hashlib.md5(page_url.encode()).hexdigest()[:8]
-    logger.info("Browser fallback: launching headless Chromium for %s", page_url)
+    logger.info("Browser fallback: launching browser for %s", page_url)
 
     # First-seen, de-duplicated media URLs (no per-segment capture — yt-dlp fetches
     # segments itself from the manifest, so capturing .ts here only caused double-writes).
@@ -857,6 +884,17 @@ def _download_via_browser(m3u8_url: str, page_url: str, title: str, output_dir: 
                 return {"success": False, "reason": "browser_launch_failed",
                         "error": f"Headless browser failed to launch — {_strip_ansi(str(e))}"}
             try:
+                # Seed the user's Cloudflare clearance so Turnstile never runs (automated
+                # Chromium can't pass it; a valid cf_clearance on the same UA+IP skips it).
+                inject = _load_cookies_for_browser(COOKIES_FILE)
+                if inject:
+                    try:
+                        context.add_cookies(inject)
+                        logger.info("Browser: injected %d cookies from cookies.txt", len(inject))
+                    except Exception as e:
+                        logger.warning("Browser: cookie injection failed (%s) — continuing without",
+                                       _strip_ansi(str(e)))
+
                 page = context.new_page()
                 page.on("response", handle_response)
 
