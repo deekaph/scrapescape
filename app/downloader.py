@@ -448,6 +448,23 @@ def _download_torrent(url: str, output_dir: str, progress_callback=None) -> dict
     return {"success": True, "title": name, "filename": name, "filepath": best, "filesize": ""}
 
 
+# A page may advertise a BitTorrent magnet, often wrapped inside another URL
+# (e.g. keepshare.org/<id>/magnet:?...). aria2c fetches it directly — no Cloudflare,
+# no signed HLS, and it's the whole file — so when one is present it's the easiest,
+# most reliable path (this is how missav links actually resolve). btih = 40 hex (v1)
+# or 32 base32 chars.
+_MAGNET_RE = re.compile(
+    r"magnet:\?xt=urn:btih:(?:[0-9A-Fa-f]{40}|[A-Za-z2-7]{32})[^\"'\s<>\\]*")
+
+
+def _extract_magnet(text: str) -> str | None:
+    """Return the first embedded magnet link in page HTML/JS (entity-decoded), or None.
+    Starts at `magnet:?`, so a wrapper prefix like keepshare.org/<id>/ is dropped."""
+    import html
+    m = _MAGNET_RE.search(html.unescape(text))
+    return m.group(0) if m else None
+
+
 def _fallback_scrape(url: str, output_dir: str, cookies_file: str | None = None, progress_callback=None) -> dict:
     """Scrape a page for video URLs and download the best one found."""
     logger.info("yt-dlp unsupported — trying fallback scrape for %s", url)
@@ -469,6 +486,13 @@ def _fallback_scrape(url: str, output_dir: str, cookies_file: str | None = None,
     page_title = title_match.group(1).strip() if title_match else "Unknown"
     page_title = re.sub(r'[<>:"/\\|?*]', '_', page_title)[:100]
     logger.info("Fallback: page title = %s", page_title)
+
+    # A magnet in the page beats everything else: aria2c pulls the whole file with no
+    # Cloudflare/HLS dance. (missav etc. embed one, sometimes behind a keepshare wrapper.)
+    magnet = _extract_magnet(page_content)
+    if magnet:
+        logger.info("Fallback: page has a magnet — downloading via aria2c (torrent)")
+        return _download_torrent(magnet, output_dir, progress_callback=progress_callback)
 
     # Find all video URLs in the full page source (HTML + inline JS)
     video_urls = set()

@@ -97,8 +97,25 @@ def test_load_cookies_for_browser():
     assert d._load_cookies_for_browser("/nonexistent/cookies.txt") == []
 
 
+def test_extract_magnet():
+    h = "304DD70534D34EADF1B6F9E35E1F9FAB8AE21F67"  # 40 hex (btih v1)
+    # The real case: magnet wrapped in a keepshare URL with HTML-entity &amp; in an href.
+    html_blob = (f'<a href="https://keepshare.org/p5uj7smo/magnet:?xt=urn:btih:{h}'
+                 f'&amp;dn=_JUQ-394C.mp4">download</a>')
+    got = d._extract_magnet(html_blob)
+    assert got == f"magnet:?xt=urn:btih:{h}&dn=_JUQ-394C.mp4", got
+    # Wrapper prefix dropped, entity decoded to a usable magnet.
+    assert got.startswith("magnet:?xt=urn:btih:")
+    # base32 btih (32 chars) also recognised.
+    b32 = "A" * 32
+    assert d._extract_magnet(f"magnet:?xt=urn:btih:{b32}") == f"magnet:?xt=urn:btih:{b32}"
+    # No magnet -> None, never raises.
+    assert d._extract_magnet("<html>no torrents here .mp4</html>") is None
+
+
 if __name__ == "__main__":
     test_classify_media_url()
     test_write_netscape_cookies()
     test_load_cookies_for_browser()
+    test_extract_magnet()
     print("browser-fallback self-checks passed")

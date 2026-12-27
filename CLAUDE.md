@@ -26,6 +26,8 @@ Production layout/systemd/Caddy: `docs/DEPLOYMENT.md`.
    curl_cffi (needs the backend installed or it 403s Cloudflare sites).
 2. **`Unsupported URL` / `No video formats`** → `_fallback_scrape`: fetch page,
    regex for `.m3u8`/`.mp4`, score, download. Direct m3u8 → `_download_m3u8_via_ytdlp`.
+   **An embedded magnet wins first** (`_extract_magnet`, even behind a keepshare.org
+   wrapper) → straight to aria2c: no Cloudflare/HLS dance. This is how missav resolves.
 3. **`403`/Cloudflare** (or fallback page-fetch fails, or scrape grabs a <1 MB
    decoy) → `_download_via_browser`: headless Chromium.
 4. **magnet:/.torrent** → aria2c (`_download_torrent`). Reports success only on
